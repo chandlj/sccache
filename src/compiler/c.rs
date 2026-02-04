@@ -26,7 +26,7 @@ use crate::dist::pkg;
 use crate::mock_command::CommandCreatorSync;
 use crate::util::{
     Digest, HashToDigest, MetadataCtimeExt, TimeMacroFinder, Timestamp, decode_path, encode_path,
-    hash_all, strip_basedirs,
+    hash_all, serialize_args_for_hash, strip_basedirs,
 };
 use async_trait::async_trait;
 use fs_err as fs;
@@ -1445,7 +1445,7 @@ impl pkg::ToolchainPackager for CToolchainPackager {
 }
 
 /// The cache is versioned by the inputs to `HashKeyParams::compute`.
-pub const CACHE_VERSION: &[u8] = b"12";
+pub const CACHE_VERSION: &[u8] = b"13";
 
 /// Environment variables that are factored into the cache key.
 static CACHED_ENV_VARS: LazyLock<HashSet<&'static OsStr>> = LazyLock::new(|| {
@@ -1550,9 +1550,9 @@ impl<'a> HashKeyParams<'a> {
 
     /// Computes the hash key based on the configured parameters.
     ///
-    /// If `basedirs` are provided, paths in the preprocessor output will be normalized by
-    /// stripping the longest matching basedir prefix. This enables cache hits across different
-    /// absolute paths (similar to ccache's CCACHE_BASEDIR).
+    /// If `basedirs` are provided, paths in both the compiler arguments and preprocessor output
+    /// will be normalized by stripping the longest matching basedir prefix. This enables cache
+    /// hits across different absolute paths (similar to ccache's CCACHE_BASEDIR).
     ///
     /// # Note
     /// If you change any of the inputs to the hash, you should change `CACHE_VERSION`.
@@ -1564,9 +1564,12 @@ impl<'a> HashKeyParams<'a> {
         m.update(&[self.plusplus as u8]);
         m.update(CACHE_VERSION);
         m.update(self.language.as_str().as_bytes());
-        for arg in self.arguments {
-            arg.hash(&mut HashToDigest { digest: &mut m });
-        }
+
+        // Serialize arguments to bytes and normalize with basedirs
+        let args_bytes = serialize_args_for_hash(self.arguments);
+        let normalized_args = strip_basedirs(&args_bytes, self.basedirs);
+        m.update(&normalized_args);
+
         for hash in self.extra_hashes {
             m.update(hash.as_bytes());
         }
@@ -1758,6 +1761,166 @@ mod test {
             b"/home/user1/project".to_vec(), // This should match (longest)
         ];
         assert_eq!(h1, hash_with_basedirs(preprocessed1, &multi_basedirs));
+    }
+
+    #[test]
+    fn test_hash_key_basedirs_in_arguments() {
+        // Test that basedir normalization works for compiler arguments (not just preprocessor output)
+        let preprocessed = b"int main() { return 0; }";
+
+        // Simulate arguments with absolute paths
+        let args_absolute = ovec!["-I/home/user/project/include", "-L/home/user/project/lib"];
+        let args_relative = ovec!["-Iinclude", "-Llib"];
+
+        let basedir = vec![b"/home/user/project/".to_vec()];
+
+        // Without basedir - hashes should differ
+        let h_abs = HashKeyParams::new("abcd", Language::C, &args_absolute, preprocessed).compute();
+        let h_rel = HashKeyParams::new("abcd", Language::C, &args_relative, preprocessed).compute();
+        assert_ne!(h_abs, h_rel, "Without basedir, absolute and relative paths should produce different hashes");
+
+        // With basedir - hashes should match after normalization
+        let h_abs_normalized = HashKeyParams::new("abcd", Language::C, &args_absolute, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+        let h_rel_with_basedir = HashKeyParams::new("abcd", Language::C, &args_relative, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        assert_eq!(
+            h_abs_normalized, h_rel_with_basedir,
+            "With basedir, normalized absolute paths should match relative paths"
+        );
+    }
+
+    #[test]
+    fn test_hash_key_separated_arguments() {
+        // Test that concatenated and separated argument forms normalize to same hash
+        let preprocessed = b"int main() { return 0; }";
+        let basedir = vec![b"/home/user/project/".to_vec()];
+
+        // Concatenated form: -I/path
+        let args_concat = ovec!["-I/home/user/project/include"];
+
+        // Separated form: -I /path (Note: this is how the parser might split them)
+        let args_separated = ovec!["-I", "/home/user/project/include"];
+
+        let h_concat = HashKeyParams::new("abcd", Language::C, &args_concat, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        let h_separated = HashKeyParams::new("abcd", Language::C, &args_separated, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        // Note: These will have different hashes due to null separators, but both should normalize paths
+        // This test verifies that basedir stripping works in both forms
+        let args_concat_rel = ovec!["-Iinclude"];
+        let args_separated_rel = ovec!["-I", "include"];
+
+        let h_concat_rel = HashKeyParams::new("abcd", Language::C, &args_concat_rel, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        let h_separated_rel = HashKeyParams::new("abcd", Language::C, &args_separated_rel, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        assert_eq!(h_concat, h_concat_rel, "Concatenated form should normalize correctly");
+        assert_eq!(h_separated, h_separated_rel, "Separated form should normalize correctly");
+    }
+
+    #[test]
+    fn test_hash_key_multiple_path_args() {
+        // Test various compiler argument types that contain paths
+        let preprocessed = b"int main() { return 0; }";
+        let basedir = vec![b"/home/user/project/".to_vec()];
+
+        let args_absolute = ovec![
+            "-I/home/user/project/include",
+            "-isystem/home/user/project/sys",
+            "--sysroot=/home/user/project/sysroot",
+            "-L/home/user/project/lib",
+            "-B/home/user/project/bin"
+        ];
+
+        let args_relative = ovec![
+            "-Iinclude",
+            "-isystemsys",
+            "--sysroot=sysroot",
+            "-Llib",
+            "-Bbin"
+        ];
+
+        let h_abs = HashKeyParams::new("abcd", Language::C, &args_absolute, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        let h_rel = HashKeyParams::new("abcd", Language::C, &args_relative, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        assert_eq!(
+            h_abs, h_rel,
+            "All path argument types should normalize correctly with basedirs"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_hash_key_windows_arguments() {
+        // Test Windows-specific path handling
+        let preprocessed = b"int main() { return 0; }";
+
+        // Windows paths with backslashes
+        let args_backslash = ovec!["-IC:\\Users\\user\\project\\include"];
+        let args_forward = ovec!["-IC:/Users/user/project/include"];
+
+        // Note: normalize_win_path converts backslashes to forward slashes
+        let basedir = vec![b"c:/users/user/project/".to_vec()];
+
+        let h_backslash = HashKeyParams::new("abcd", Language::C, &args_backslash, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        let h_forward = HashKeyParams::new("abcd", Language::C, &args_forward, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        assert_eq!(
+            h_backslash, h_forward,
+            "Windows paths with backslashes and forward slashes should normalize to same hash"
+        );
+    }
+
+    #[test]
+    fn test_hash_key_no_false_matches() {
+        // Ensure basedir matching doesn't create false positives
+        let preprocessed = b"int main() { return 0; }";
+
+        let args1 = ovec!["-I/proj/include"];
+        let args2 = ovec!["-I/project/include"];
+
+        // Basedir /proj/ should match /proj/include but NOT /project/include
+        let basedir = vec![b"/proj/".to_vec()];
+
+        let h1 = HashKeyParams::new("abcd", Language::C, &args1, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        let h2 = HashKeyParams::new("abcd", Language::C, &args2, preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        // h1 should have basedir stripped (resulting in -Iinclude)
+        let h1_expected = HashKeyParams::new("abcd", Language::C, &ovec!["-Iinclude"], preprocessed)
+            .with_basedirs(&basedir)
+            .compute();
+
+        assert_eq!(h1, h1_expected, "Basedir should match /proj/include");
+
+        // h2 should NOT have basedir stripped (still /project/include)
+        assert_ne!(h1, h2, "Basedir /proj/ should not match /project/include");
     }
 
     #[test]

@@ -1054,12 +1054,58 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
         // Use memchr's fast substring search
         let finder = memchr::memmem::find_iter(normalized_output, &basedir);
 
+        // Check if this is an absolute path (starts with / or drive letter on Windows)
+        let is_absolute_path = !basedir.is_empty() && (basedir[0] == b'/' ||
+            (basedir.len() >= 2 && basedir[1] == b':'));
+
         for pos in finder {
-            // Check if this is a valid boundary (start, whitespace, quote, or '<')
-            let is_boundary = pos == 0
-                || normalized_output[pos - 1].is_ascii_whitespace()
-                || normalized_output[pos - 1] == b'"'
-                || normalized_output[pos - 1] == b'<';
+            // For absolute paths, we're less strict about boundaries since they're
+            // unambiguous (e.g., -I/home/user/project/include is clear even though 'I' precedes the path).
+            // For relative paths, we need proper word boundaries to avoid false matches.
+            let is_boundary = if pos == 0 {
+                true
+            } else {
+                let prev = normalized_output[pos - 1];
+                if is_absolute_path {
+                    // For absolute paths, match after characters that typically precede paths in compiler
+                    // arguments and preprocessor output.
+                    // Be careful to avoid matching substrings of longer paths like "text/home/user/"
+
+                    // Check if this looks like a compiler flag by looking back for a dash followed by
+                    // only alphanumeric characters (e.g., -I, -L, -isystem, -B, etc.)
+                    let is_likely_flag = if prev.is_ascii_alphabetic() {
+                        // Look back to find if there's a dash before only alphanumeric chars
+                        // This handles both -I/path and -isystem/path
+                        let mut check_pos = pos - 1;
+                        while check_pos > 0 && normalized_output[check_pos].is_ascii_alphanumeric() {
+                            check_pos -= 1;
+                        }
+                        // If we stopped at a dash (and it's at word boundary), this is a flag
+                        normalized_output[check_pos] == b'-' &&
+                            (check_pos == 0 ||
+                             normalized_output[check_pos - 1].is_ascii_whitespace() ||
+                             normalized_output[check_pos - 1] == b'\0')
+                    } else {
+                        false
+                    };
+
+                    prev.is_ascii_whitespace()
+                        || prev == b'"'
+                        || prev == b'<'
+                        || prev == b'='
+                        || prev == b'\0'
+                        || is_likely_flag
+                        || prev == b':' // e.g., -Xlinker:-rpath:/path (colon-separated paths)
+                        || prev == b',' // e.g., some compilers use comma-separated paths
+                } else {
+                    // For relative paths, be more conservative - require clear boundaries
+                    prev.is_ascii_whitespace()
+                        || prev == b'"'
+                        || prev == b'<'
+                        || prev == b'='
+                        || prev == b'\0'
+                }
+            };
 
             if is_boundary {
                 matches.push((pos, basedir.len(), idx));
@@ -1107,6 +1153,40 @@ pub fn strip_basedirs<'a>(preprocessor_output: &'a [u8], basedirs: &[Vec<u8>]) -
     result.extend_from_slice(&preprocessor_output[current_pos..]);
 
     Cow::Owned(result)
+}
+
+/// Serialize OsString arguments to bytes for hashing with basedir normalization.
+///
+/// Converts arguments to a byte representation suitable for basedir stripping.
+/// Uses null bytes as separators between arguments to preserve argument boundaries.
+///
+/// # Arguments
+/// * `args` - The compiler arguments to serialize
+///
+/// # Returns
+/// A byte vector containing all arguments concatenated with null byte separators.
+pub fn serialize_args_for_hash(args: &[OsString]) -> Vec<u8> {
+    let mut result = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            result.push(0); // null separator
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            result.extend_from_slice(arg.as_bytes());
+        }
+        #[cfg(windows)]
+        {
+            // On Windows, convert UTF-16 OsString to UTF-8 bytes
+            if let Some(s) = arg.to_str() {
+                result.extend_from_slice(s.as_bytes());
+            } else {
+                result.extend_from_slice(arg.to_string_lossy().as_bytes());
+            }
+        }
+    }
+    result
 }
 
 /// Normalize path for case-insensitive comparison.
