@@ -18,6 +18,9 @@ use crate::errors::*;
 
 use super::http_client::set_user_agent;
 
+#[cfg(feature = "s3")]
+use aws_credential_types::provider::ProvideCredentials;
+
 pub struct S3Cache {
     bucket: String,
     region: Option<String>,
@@ -65,7 +68,7 @@ impl S3Cache {
         self.enable_virtual_host_style = enable_virtual_host_style;
         self
     }
-    pub fn build(self) -> Result<Operator> {
+    pub async fn build(self) -> Result<Operator> {
         let mut builder = S3::default().bucket(&self.bucket).root(&self.key_prefix);
 
         if let Some(region) = &self.region {
@@ -87,6 +90,9 @@ impl S3Cache {
                 // Allow anonymous access to S3 so that OpenDAL will not
                 // throw error when no credentials are provided.
                 .allow_anonymous();
+        } else {
+            // Use AWS SDK credential chain for full SSO, IRSA, and other provider support
+            builder = self.load_aws_credentials(builder).await?;
         }
 
         if let Some(endpoint) = &self.endpoint {
@@ -102,6 +108,54 @@ impl S3Cache {
             .layer(LoggingLayer::default())
             .finish();
         Ok(op)
+    }
+
+    /// Load AWS credentials using the official AWS SDK credential chain.
+    /// This supports:
+    /// - Environment variables (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN)
+    /// - Shared config/credentials files (~/.aws/config, ~/.aws/credentials)
+    /// - AWS SSO (IAM Identity Center) - reads from ~/.aws/cli/cache after `aws sso login`
+    /// - EKS Pod Identity / IRSA (Web Identity Token) - AWS_WEB_IDENTITY_TOKEN_FILE
+    /// - ECS Task Metadata
+    /// - EC2 Instance Metadata
+    async fn load_aws_credentials(&self, mut builder: S3) -> Result<S3> {
+        use aws_config::BehaviorVersion;
+
+        // Build AWS config with optional region
+        let mut config_loader = aws_config::defaults(BehaviorVersion::latest());
+
+        if let Some(region) = &self.region {
+            config_loader = config_loader.region(aws_config::Region::new(region.clone()));
+        }
+
+        let config = config_loader.load().await;
+
+        // Get credentials from the AWS SDK credential chain
+        if let Some(credentials_provider) = config.credentials_provider() {
+            match credentials_provider.provide_credentials().await {
+                Ok(credentials) => {
+                    log::debug!("Successfully loaded AWS credentials from credential chain");
+
+                    builder = builder
+                        .access_key_id(credentials.access_key_id())
+                        .secret_access_key(credentials.secret_access_key());
+
+                    // Add session token if present (required for STS, SSO, IRSA, etc.)
+                    if let Some(token) = credentials.session_token() {
+                        builder = builder.session_token(token);
+                    }
+                }
+                Err(err) => {
+                    log::warn!("Failed to load AWS credentials from credential chain: {}", err);
+                    log::warn!("Falling back to OpenDAL's default credential loading");
+                    // Don't fail - let OpenDAL try its own credential chain
+                }
+            }
+        } else {
+            log::debug!("No AWS credentials provider configured, using OpenDAL default");
+        }
+
+        Ok(builder)
     }
 }
 

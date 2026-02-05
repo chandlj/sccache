@@ -82,6 +82,10 @@ reqwest = { version = "0.12", features = [
   "rustls-tls-native-roots",
   "trust-dns",
 ], optional = true }
+# AWS SDK for native credential chain (SSO, IRSA, etc.)
+aws-config = { version = "1.5", optional = true }
+aws-credential-types = { version = "1.2", optional = true }
+reqsign-aws-v4 = { version = "2.0.1", default-features = false, optional = true }
 semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = ">=1.0, <1.0.147" # zmij (used in 1.0.147+) requires Rust 1.84+
@@ -176,7 +180,7 @@ memcached = ["opendal/services-memcached"]
 native-zlib = []
 oss = ["opendal/services-oss", "reqsign", "reqwest"]
 redis = ["url", "opendal/services-redis"]
-s3 = ["opendal/services-s3", "reqsign", "reqwest"]
+s3 = ["opendal/services-s3", "reqsign", "reqsign-aws-v4", "reqwest", "aws-config", "aws-credential-types"]
 webdav = ["opendal/services-webdav", "reqwest"]
 # Enable features that will build a vendored version of openssl and
 # statically linked with it, instead of linking against the system-wide openssl

@@ -733,13 +733,17 @@ pub fn storage_from_config(
                 );
                 let storage_builder =
                     S3Cache::new(c.bucket.clone(), c.key_prefix.clone(), c.no_credentials);
-                let operator = storage_builder
-                    .with_region(c.region.clone())
-                    .with_endpoint(c.endpoint.clone())
-                    .with_use_ssl(c.use_ssl)
-                    .with_server_side_encryption(c.server_side_encryption)
-                    .with_enable_virtual_host_style(c.enable_virtual_host_style)
-                    .build()
+                let operator = pool
+                    .block_on(async {
+                        storage_builder
+                            .with_region(c.region.clone())
+                            .with_endpoint(c.endpoint.clone())
+                            .with_use_ssl(c.use_ssl)
+                            .with_server_side_encryption(c.server_side_encryption)
+                            .with_enable_virtual_host_style(c.enable_virtual_host_style)
+                            .build()
+                            .await
+                    })
                     .map_err(|err| anyhow!("create s3 cache failed: {err:?}"))?;
 
                 let storage = RemoteStorage::new(operator, config.basedirs.clone());
@@ -893,9 +897,9 @@ mod test {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg(feature = "s3")]
-    fn test_operator_storage_s3_with_basedirs() {
+    async fn test_operator_storage_s3_with_basedirs() {
         // Create S3 operator (doesn't need real credentials for this test)
         let operator = crate::cache::s3::S3Cache::new(
             "test-bucket".to_string(),
@@ -904,6 +908,7 @@ mod test {
         )
         .with_region(Some("us-east-1".to_string()))
         .build()
+        .await
         .expect("Failed to create S3 cache operator");
 
         let basedirs = vec![b"/home/user/project".to_vec(), b"/opt/build".to_vec()];
